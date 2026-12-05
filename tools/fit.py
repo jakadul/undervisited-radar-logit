@@ -1,8 +1,8 @@
-"""Fit main.py's logistic regression on the practice weeks.
+"""Fit main.py's two logistic regressions on the practice weeks.
 
 Usage: python3 tools/fit.py <kit>/examples/reference [l2] [decay]
-Prints the fitted constants, each week's in-sample score and a
-leave-one-week-out evaluation."""
+Prints the fitted constants, each week's in-sample score, a leave-one-week-out
+evaluation and the hidden points that evaluation suggests."""
 import json
 import math
 import os
@@ -85,40 +85,87 @@ def ndcg(picks, breakouts):
     return gain / sum(1 / math.log2(i + 2) for i in range(n))
 
 
-def evaluate(model, week):
-    M.MEAN, M.STD, M.WEIGHTS = model
-    wid, snap, br = week
-    return ndcg(M.rank(snap), br)
+# Hidden tests per bar for each kind of week, 6 points each; dead weeks 5 points each.
+HIDDEN = {"quiet": 2, "normal": 1, "viral": 2}
+BARS = (0.2, 0.4, 0.6)
+
+
+# The practice weeks' kinds (p05 has 4 breakouts but is a normal, flat week).
+KINDS = {"p01": "quiet", "p02": "quiet", "p03": "quiet", "p04": "normal", "p05": "normal",
+         "p06": "normal", "p07": "viral", "p08": "viral", "p09": "viral", "p10": "dead",
+         "p11": "dead", "p12": "dead"}
+
+
+def kind(wid, n):
+    if wid in KINDS:
+        return KINDS[wid]
+    return "dead" if n == 0 else "quiet" if n <= 3 else "normal" if n <= 8 else "viral"
+
+
+def hidden_points(scores):
+    """Expected hidden points from per-week scores [(kind, score)]: for each kind the
+    share of its practice weeks clearing each bar, times the hidden tests at that bar."""
+    by = {}
+    for k, s in scores:
+        by.setdefault(k, []).append(s)
+    pts = {}
+    for k, per_bar in HIDDEN.items():
+        ss = by.get(k, [])
+        pts[k] = sum(6 * per_bar * sum(s >= b for s in ss) / len(ss) for b in BARS) if ss else 0.0
+    ss = by.get("dead", [])
+    pts["dead"] = 10.0 * sum(s == 1.0 for s in ss) / len(ss) if ss else 0.0
+    return sum(pts.values()), pts
+
+
+def fit_low(weeks, data, l2):
+    """LOW: every feature, on the weeks below viral drift."""
+    return fit([r for w in weeks if data[w[0]][0] < M.VIRAL for r in data[w[0]][1]], l2)
+
+
+def fit_all(weeks, data, l2):
+    """ALL: every week, without the last feature (spike fading)."""
+    return fit([(i, x[:-1], y) for w in weeks for i, x, y in data[w[0]][1]], l2)
+
+
+def evaluate(week, low, alls):
+    M.LOW, M.ALL = low, alls
+    return ndcg(M.rank(week[1]), week[2])
 
 
 def main():
     ref = sys.argv[1]
-    l2 = float(sys.argv[2]) if len(sys.argv) > 2 else 0.1
+    l2 = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
     if len(sys.argv) > 3:
         M.DECAY = float(sys.argv[3])
     weeks = load(ref)
     data = {w[0]: week_rows(w[1], w[2]) for w in weeks}
-    allrows = [r for w in weeks for r in data[w[0]][1]]
-    model = fit(allrows, l2)
+    low, alls = fit_low(weeks, data, l2), fit_all(weeks, data, l2)
     print("in-sample:")
     tot = 0.0
     for w in weeks:
-        s = evaluate(model, w)
+        s = evaluate(w, low, alls)
         tot += s
         print(f"  {w[0]} drift={data[w[0]][0]:.3f} breakouts={len(w[2]):2d} score={s:.3f}")
     print(f"  mean {tot / len(weeks):.4f}")
     print("leave-one-week-out:")
-    tot, passed = 0.0, 0
+    tot, passed, loo = 0.0, 0, []
     for w in weeks:
-        rows = [r for v in weeks if v[0] != w[0] for r in data[v[0]][1]]
-        s = evaluate(fit(rows, l2), w)
+        rest = [v for v in weeks if v[0] != w[0]]
+        if data[w[0]][0] < M.VIRAL:
+            s = evaluate(w, fit_low(rest, data, l2), None)
+        else:
+            s = evaluate(w, None, fit_all(rest, data, l2))
         tot += s
         passed += s >= 0.4 if w[2] else s == 1.0
-        print(f"  {w[0]} score={s:.3f}")
+        loo.append((kind(w[0], len(w[2])), s))
+        print(f"  {w[0]} {loo[-1][0]:6s} score={s:.3f}")
     print(f"  mean {tot / len(weeks):.4f} passed {passed}/{len(weeks)}")
-    mean, std, w = model
+    est, pts = hidden_points(loo)
+    print(f"  hidden points estimate {est:.1f}/100 (" +
+          ", ".join(f"{k} {v:.1f}" for k, v in pts.items()) + ")")
     r = lambda xs: "[" + ", ".join(f"{x:.6g}" for x in xs) + "]"
-    print(f"MEAN = {r(mean)}\nSTD = {r(std)}\nWEIGHTS = {r(w)}")
+    for name, (mean, std, w) in (("LOW", low), ("ALL", alls)):
+        print(f"{name} = ({r(mean)},\n       {r(std)},\n       {r(w)})")
 
 
 if __name__ == "__main__":
